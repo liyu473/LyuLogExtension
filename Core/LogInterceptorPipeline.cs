@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -11,63 +12,100 @@ internal readonly record struct LogInterceptorDescriptor(
     Type? InterceptorType);
 
 /// <summary>
-/// 日志拦截执行管线：负责延迟解析 DI 拦截器、重入保护、异常隔离与资源释放
+/// 日志拦截执行管线：负责无锁延迟解析 DI 拦截器、重入保护、异常隔离与资源释放
 /// </summary>
 internal sealed class LogInterceptorPipeline : IDisposable
 {
+    private const int ResolveStateUnresolved = 0;
+    private const int ResolveStateResolving = 1;
+    private const int ResolveStateResolved = 2;
+
     // AsyncLocal 同时阻止同步递归与拦截器内 Task.Run 引发的异步死循环
     private static readonly AsyncLocal<bool> IsInInterceptor = new();
 
-    // 正在延迟解析 DI 拦截器时的重入标记，避免拦截器构造函数写日志造成循环依赖或死锁
+    // 正在延迟解析 DI 拦截器时的重入标记，避免拦截器构造函数写日志造成循环依赖
     private static readonly AsyncLocal<bool> IsResolvingFromDi = new();
 
     // 零分配保护 ShouldIntercept 过滤判断期间的同步重入
     [ThreadStatic]
     private static bool _isEvaluatingFilter;
 
+    // 线程局部作用域收集缓冲，避免无活跃作用域或收集作用域时分配闭包
+    [ThreadStatic]
+    private static List<object?>? _threadScopeBuffer;
+
+    private static readonly Action<object?, object?> AppendScopeToBuffer = static (scope, _) =>
+    {
+        (_threadScopeBuffer ??= []).Add(scope);
+    };
+
     private readonly LogInterceptorDescriptor[] _descriptors;
+    private readonly bool _deferDiResolution;
+    private readonly ILogInterceptor[] _baseInterceptors;
     private readonly List<IDisposable> _ownedDisposables = [];
-    private readonly object _resolveLock = new();
 
     private volatile ILogInterceptor[] _activeInterceptors;
-    private volatile bool _resolved;
+    private int _resolveState;
     private IServiceProvider? _serviceProvider;
     private int _disposed;
 
     public LogInterceptorPipeline(IReadOnlyList<LogInterceptorDescriptor> descriptors, bool deferDiResolution)
     {
         _descriptors = [.. descriptors];
+        _deferDiResolution = deferDiResolution;
 
         // 静态模式下没有 DI 容器，立即构造所有拦截器；DI 模式下先缓存直接实例，等待容器就绪后合并解析
         if (!deferDiResolution)
         {
-            _activeInterceptors = BuildStaticInterceptors();
-            _resolved = true;
+            _baseInterceptors = BuildStaticInterceptors();
+            _activeInterceptors = _baseInterceptors;
+            _resolveState = ResolveStateResolved;
         }
         else
         {
-            _activeInterceptors = ExtractDirectInterceptors();
-            _resolved = false;
+            _baseInterceptors = ExtractDirectInterceptors();
+            _activeInterceptors = _baseInterceptors;
+            _resolveState = ResolveStateUnresolved;
         }
     }
 
     internal LoggerExternalScopeProvider ScopeProvider { get; } = new();
 
     /// <summary>
-    /// 绑定已构建的 DI 容器，供首次记录日志时延迟解析 DI 拦截器
+    /// 当前是否已释放或已完成解析且无任何活跃拦截器（用于热路径跳过 Scope 压栈）
+    /// </summary>
+    internal bool IsEmptyAndResolved =>
+        Volatile.Read(ref _disposed) == 1 ||
+        (Volatile.Read(ref _resolveState) == ResolveStateResolved && _activeInterceptors.Length == 0);
+
+    /// <summary>
+    /// 绑定已构建的 DI 容器，供首次记录日志时无锁延迟解析 DI 拦截器
     /// </summary>
     internal void AttachServiceProvider(IServiceProvider serviceProvider)
     {
         if (Volatile.Read(ref _disposed) == 1)
             return;
 
-        lock (_resolveLock)
+        var previous = Interlocked.Exchange(ref _serviceProvider, serviceProvider);
+        if (!ReferenceEquals(previous, serviceProvider))
         {
-            if (ReferenceEquals(_serviceProvider, serviceProvider))
-                return;
+            Interlocked.CompareExchange(ref _resolveState, ResolveStateUnresolved, ResolveStateResolved);
+        }
+    }
 
-            _serviceProvider = serviceProvider;
-            _resolved = false;
+    /// <summary>
+    /// 当外部/静态工厂所绑定的 DI 容器释放时安全解绑，恢复静态拦截器集合避免访问已释放的 DI 拦截器
+    /// </summary>
+    internal void DetachServiceProvider(IServiceProvider serviceProvider)
+    {
+        if (Volatile.Read(ref _disposed) == 1)
+            return;
+
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _serviceProvider, null, serviceProvider), serviceProvider))
+        {
+            _activeInterceptors = _baseInterceptors;
+            var targetState = _deferDiResolution ? ResolveStateUnresolved : ResolveStateResolved;
+            Interlocked.CompareExchange(ref _resolveState, targetState, ResolveStateResolved);
         }
     }
 
@@ -76,8 +114,14 @@ internal sealed class LogInterceptorPipeline : IDisposable
     /// </summary>
     public bool HasMatchingInterceptor(string category, LogLevel logLevel)
     {
-        if (logLevel == LogLevel.None || _isEvaluatingFilter || IsInInterceptor.Value || IsResolvingFromDi.Value)
+        if (IsEmptyAndResolved ||
+            logLevel == LogLevel.None ||
+            _isEvaluatingFilter ||
+            IsInInterceptor.Value ||
+            IsResolvingFromDi.Value)
+        {
             return false;
+        }
 
         var interceptors = GetInterceptors();
         if (interceptors.Length == 0)
@@ -118,8 +162,14 @@ internal sealed class LogInterceptorPipeline : IDisposable
         Exception? exception,
         Func<TState, Exception?, string> formatter)
     {
-        if (logLevel == LogLevel.None || _isEvaluatingFilter || IsInInterceptor.Value || IsResolvingFromDi.Value)
+        if (IsEmptyAndResolved ||
+            logLevel == LogLevel.None ||
+            _isEvaluatingFilter ||
+            IsInInterceptor.Value ||
+            IsResolvingFromDi.Value)
+        {
             return false;
+        }
 
         var interceptors = GetInterceptors();
         if (interceptors.Length == 0)
@@ -142,14 +192,15 @@ internal sealed class LogInterceptorPipeline : IDisposable
                     enteredGuard = true;
                 }
 
+                // 命中时直接同步固化消息与作用域快照，零闭包分配且确保异步投递后安全可读
                 context ??= new LogInterceptContext(
                     DateTimeOffset.Now,
                     logLevel,
                     category,
                     eventId,
                     exception,
-                    () => formatter(state, exception) ?? string.Empty,
-                    () => CollectScopes(ScopeProvider));
+                    FormatMessageSafe(formatter, state, exception),
+                    CollectScopes(ScopeProvider));
 
                 try
                 {
@@ -165,8 +216,6 @@ internal sealed class LogInterceptorPipeline : IDisposable
         }
         finally
         {
-            context?.Complete();
-
             if (enteredGuard)
                 IsInInterceptor.Value = false;
         }
@@ -177,7 +226,8 @@ internal sealed class LogInterceptorPipeline : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) == 1)
             return;
 
-        _serviceProvider = null;
+        Interlocked.Exchange(ref _serviceProvider, null);
+        _activeInterceptors = [];
 
         // 仅释放非 DI 托管的自有拦截器，避免与 ServiceProvider 重复释放
         foreach (var disposable in _ownedDisposables)
@@ -195,66 +245,161 @@ internal sealed class LogInterceptorPipeline : IDisposable
 
     private ILogInterceptor[] GetInterceptors()
     {
-        if (_resolved || Volatile.Read(ref _disposed) == 1)
-            return _activeInterceptors;
-
-        if (IsResolvingFromDi.Value)
-            return [];
-
-        lock (_resolveLock)
+        while (true)
         {
-            if (_resolved || Volatile.Read(ref _disposed) == 1)
+            if (Volatile.Read(ref _disposed) == 1)
+                return [];
+
+            if (Volatile.Read(ref _resolveState) == ResolveStateResolved)
                 return _activeInterceptors;
 
-            if (_serviceProvider is null)
+            var sp = Volatile.Read(ref _serviceProvider);
+            if (sp is null || IsResolvingFromDi.Value)
                 return _activeInterceptors;
 
+            // 无锁单飞解析：绝不在持锁状态下调用 DI 容器，避免与容器单例锁形成 AB-BA 死锁
+            if (Interlocked.CompareExchange(ref _resolveState, ResolveStateResolving, ResolveStateUnresolved) != ResolveStateUnresolved)
+                return _activeInterceptors;
+
+            ILogInterceptor[]? resolvedInterceptors = null;
             IsResolvingFromDi.Value = true;
             try
             {
-                var diInterceptors = _serviceProvider.GetServices<ILogInterceptor>().ToList();
-                var merged = new List<ILogInterceptor>(_descriptors.Length + diInterceptors.Count);
-
-                // 按 Builder 声明顺序组装直接实例与 DI 拦截器，避免重复执行
-                foreach (var descriptor in _descriptors)
-                {
-                    if (descriptor.Instance is not null)
-                    {
-                        merged.Add(descriptor.Instance);
-                        diInterceptors.RemoveAll(x => ReferenceEquals(x, descriptor.Instance));
-                    }
-                    else if (descriptor.InterceptorType is not null)
-                    {
-                        var matchedIndex = diInterceptors.FindIndex(x => x.GetType() == descriptor.InterceptorType);
-                        if (matchedIndex >= 0)
-                        {
-                            merged.Add(diInterceptors[matchedIndex]);
-                            diInterceptors.RemoveAt(matchedIndex);
-                        }
-                    }
-                }
-
-                // 追加仅通过 services.AddLogInterceptor 注册的 DI 拦截器
-                foreach (var remaining in diInterceptors)
-                {
-                    merged.Add(remaining);
-                }
-
-                _activeInterceptors = [.. merged];
-                _resolved = true;
+                var diInterceptors = sp.GetServices<ILogInterceptor>().ToList();
+                resolvedInterceptors = MergeInterceptors(diInterceptors);
             }
-            catch (ObjectDisposedException)
+            catch (Exception ex)
             {
-                // 容器已释放时保留现有直接拦截器并停止重试解析
-                _resolved = true;
+                // 隔离所有 DI 解析异常，避免击穿 IsEnabled/Log 与业务线程
+                Trace.TraceError($"[LyuLogExtension] Failed to resolve DI log interceptors: {ex}");
             }
             finally
             {
                 IsResolvingFromDi.Value = false;
             }
 
-            return _activeInterceptors;
+            if (Volatile.Read(ref _disposed) == 1)
+            {
+                _activeInterceptors = [];
+                Interlocked.Exchange(ref _resolveState, ResolveStateResolved);
+                return [];
+            }
+
+            // 解析期间若容器被切换或解绑，放弃陈旧结果并重置状态供新容器解析
+            var currentSp = Volatile.Read(ref _serviceProvider);
+            if (!ReferenceEquals(sp, currentSp))
+            {
+                if (currentSp is null)
+                {
+                    _activeInterceptors = _baseInterceptors;
+                }
+
+                Interlocked.Exchange(
+                    ref _resolveState,
+                    currentSp is null && !_deferDiResolution
+                        ? ResolveStateResolved
+                        : ResolveStateUnresolved);
+                continue;
+            }
+
+            if (resolvedInterceptors is not null)
+            {
+                _activeInterceptors = resolvedInterceptors;
+            }
+
+            Interlocked.Exchange(ref _resolveState, ResolveStateResolved);
+
+            // 全屏障发布后再次校验容器引用，闭合与并发 AttachServiceProvider/DetachServiceProvider 之间的竞态窗口
+            currentSp = Volatile.Read(ref _serviceProvider);
+            if (!ReferenceEquals(sp, currentSp))
+            {
+                if (currentSp is null)
+                {
+                    _activeInterceptors = _baseInterceptors;
+                }
+
+                var targetState = currentSp is null && !_deferDiResolution
+                    ? ResolveStateResolved
+                    : ResolveStateUnresolved;
+                Interlocked.CompareExchange(ref _resolveState, targetState, ResolveStateResolved);
+                continue;
+            }
+
+            return Volatile.Read(ref _disposed) == 1 ? [] : _activeInterceptors;
         }
+    }
+
+    private ILogInterceptor[] MergeInterceptors(List<ILogInterceptor> diInterceptors)
+    {
+        if (!_deferDiResolution)
+        {
+            // 静态构造的工厂后续绑定 DI 容器时，保留既有静态实例并追加 DI 中未重复的拦截器；
+            // 若同一拦截器类型同时以类型方式静态注册并注册到 DI，避免重复执行两遍
+            HashSet<Type>? staticTypes = null;
+            foreach (var descriptor in _descriptors)
+            {
+                if (descriptor.InterceptorType is not null)
+                {
+                    staticTypes ??= [];
+                    staticTypes.Add(descriptor.InterceptorType);
+                }
+            }
+
+            var staticMerged = new List<ILogInterceptor>(_baseInterceptors.Length + diInterceptors.Count);
+            staticMerged.AddRange(_baseInterceptors);
+            foreach (var diInterceptor in diInterceptors)
+            {
+                if (ContainsReference(staticMerged, diInterceptor))
+                    continue;
+
+                if (staticTypes is not null && staticTypes.Contains(diInterceptor.GetType()))
+                    continue;
+
+                staticMerged.Add(diInterceptor);
+            }
+
+            return [.. staticMerged];
+        }
+
+        var merged = new List<ILogInterceptor>(_descriptors.Length + diInterceptors.Count);
+
+        // 按 Builder 声明顺序组装直接实例与 DI 拦截器，避免重复执行
+        foreach (var descriptor in _descriptors)
+        {
+            if (descriptor.Instance is not null)
+            {
+                merged.Add(descriptor.Instance);
+                diInterceptors.RemoveAll(x => ReferenceEquals(x, descriptor.Instance));
+            }
+            else if (descriptor.InterceptorType is not null)
+            {
+                var matchedIndex = diInterceptors.FindIndex(x => x.GetType() == descriptor.InterceptorType);
+                if (matchedIndex >= 0)
+                {
+                    merged.Add(diInterceptors[matchedIndex]);
+                    diInterceptors.RemoveAt(matchedIndex);
+                }
+            }
+        }
+
+        // 追加仅通过 services.AddLogInterceptor 注册的 DI 拦截器
+        foreach (var remaining in diInterceptors)
+        {
+            merged.Add(remaining);
+        }
+
+        return [.. merged];
+    }
+
+    private static bool ContainsReference(List<ILogInterceptor> list, ILogInterceptor candidate)
+    {
+        foreach (var item in list)
+        {
+            if (ReferenceEquals(item, candidate))
+                return true;
+        }
+
+        return false;
     }
 
     private ILogInterceptor[] BuildStaticInterceptors()
@@ -336,15 +481,39 @@ internal sealed class LogInterceptorPipeline : IDisposable
         }
     }
 
+    private static string FormatMessageSafe<TState>(
+        Func<TState, Exception?, string> formatter,
+        TState state,
+        Exception? exception)
+    {
+        try
+        {
+            return formatter(state, exception) ?? string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
     private static IReadOnlyList<object?> CollectScopes(LoggerExternalScopeProvider scopeProvider)
     {
-        List<object?>? scopes = null;
-        scopeProvider.ForEachScope((scope, _) =>
-        {
-            scopes ??= [];
-            scopes.Add(scope);
-        }, (object?)null);
+        var buffer = _threadScopeBuffer;
+        buffer?.Clear();
 
-        return scopes is null ? [] : scopes;
+        try
+        {
+            scopeProvider.ForEachScope(AppendScopeToBuffer, (object?)null);
+
+            buffer = _threadScopeBuffer;
+            if (buffer is null || buffer.Count == 0)
+                return [];
+
+            return buffer.ToArray();
+        }
+        finally
+        {
+            _threadScopeBuffer?.Clear();
+        }
     }
 }

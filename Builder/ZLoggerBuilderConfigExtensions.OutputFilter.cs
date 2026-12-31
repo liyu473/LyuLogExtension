@@ -9,7 +9,7 @@ namespace LyuLogExtension.Builder;
 public static partial class ZLoggerBuilderConfigExtensions
 {
     /// <summary>
-    /// 为最后添加的文件输出设置独立过滤器
+    /// 为最后添加的文件输出设置独立过滤器（若尚未添加文件输出则忽略）
     /// </summary>
     /// <param name="builder">构建器</param>
     /// <param name="category">类别名称</param>
@@ -20,6 +20,8 @@ public static partial class ZLoggerBuilderConfigExtensions
         LogLevel minLevel
     )
     {
+        ArgumentNullException.ThrowIfNull(builder);
+
         var lastOutput = builder.Config.Outputs.LastOrDefault();
         if (lastOutput != null)
         {
@@ -29,13 +31,16 @@ public static partial class ZLoggerBuilderConfigExtensions
     }
 
     /// <summary>
-    /// 为最后添加的文件输出设置多个独立过滤器
+    /// 为最后添加的文件输出设置多个独立过滤器（若尚未添加文件输出则忽略）
     /// </summary>
     public static ZLoggerBuilder WithOutputFilters(
         this ZLoggerBuilder builder,
         Dictionary<string, LogLevel> filters
     )
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(filters);
+
         var lastOutput = builder.Config.Outputs.LastOrDefault();
         if (lastOutput != null)
         {
@@ -48,10 +53,12 @@ public static partial class ZLoggerBuilderConfigExtensions
     }
 
     /// <summary>
-    /// 设置最后添加的文件输出不使用全局过滤器
+    /// 设置最后添加的文件输出不使用全局过滤器（若尚未添加文件输出则忽略）
     /// </summary>
     public static ZLoggerBuilder WithoutGlobalFilters(this ZLoggerBuilder builder)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+
         var lastOutput = builder.Config.Outputs.LastOrDefault();
         if (lastOutput != null)
         {
@@ -65,9 +72,11 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder OnlyCategory(this ZLoggerBuilder builder, string categoryPrefix)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentException.ThrowIfNullOrWhiteSpace(categoryPrefix);
+
         var lastOutput = GetRequiredLastOutput(builder);
-        AddDistinctPrefixes(lastOutput.IncludeCategories, [categoryPrefix]);
+        CategoryPrefixMatcher.AddDistinct(lastOutput.IncludeCategories, [categoryPrefix]);
         return builder;
     }
 
@@ -76,9 +85,17 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder OnlyCategories(this ZLoggerBuilder builder, params string[] categoryPrefixes)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(categoryPrefixes);
+
+        var normalized = CategoryPrefixMatcher.Normalize(categoryPrefixes);
+        if (normalized.Length == 0)
+        {
+            throw new ArgumentException("至少需要提供一个非空的分类前缀。", nameof(categoryPrefixes));
+        }
+
         var lastOutput = GetRequiredLastOutput(builder);
-        AddDistinctPrefixes(lastOutput.IncludeCategories, categoryPrefixes);
+        CategoryPrefixMatcher.AddDistinct(lastOutput.IncludeCategories, normalized);
         return builder;
     }
 
@@ -87,9 +104,11 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder ExcludeCategory(this ZLoggerBuilder builder, string categoryPrefix)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentException.ThrowIfNullOrWhiteSpace(categoryPrefix);
+
         var lastOutput = GetRequiredLastOutput(builder);
-        AddDistinctPrefixes(lastOutput.ExcludeCategories, [categoryPrefix]);
+        CategoryPrefixMatcher.AddDistinct(lastOutput.ExcludeCategories, [categoryPrefix]);
         return builder;
     }
 
@@ -98,17 +117,22 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder ExcludeCategories(this ZLoggerBuilder builder, params string[] categoryPrefixes)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(categoryPrefixes);
+
         var lastOutput = GetRequiredLastOutput(builder);
-        AddDistinctPrefixes(lastOutput.ExcludeCategories, categoryPrefixes);
+        CategoryPrefixMatcher.AddDistinct(lastOutput.ExcludeCategories, categoryPrefixes);
         return builder;
     }
 
     /// <summary>
-    /// 将最后添加的文件输出设为独占分流：其白名单分类自动从其他未设白名单的通用文件输出中排除
+    /// 将最后添加的文件输出设为独占分流：其白名单分类自动从其他未设白名单的通用文件输出中排除。
+    /// 注意：需配合 <see cref="OnlyCategory"/> / <see cref="OnlyCategories"/> 或 <see cref="AddFeatureOutput(ZLoggerBuilder, string, string, LogLevel, LogLevel?, string?, bool)"/> 配置白名单前缀才会生效。
     /// </summary>
     public static ZLoggerBuilder Exclusive(this ZLoggerBuilder builder, bool enabled = true)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+
         var lastOutput = GetRequiredLastOutput(builder);
         lastOutput.IsExclusive = enabled;
         return builder;
@@ -123,6 +147,8 @@ public static partial class ZLoggerBuilderConfigExtensions
         LogLevel minLevel
     )
     {
+        ArgumentNullException.ThrowIfNull(builder);
+
         builder.Config.ConsoleCategoryFilters[category] = minLevel;
         return builder;
     }
@@ -135,6 +161,9 @@ public static partial class ZLoggerBuilderConfigExtensions
         Dictionary<string, LogLevel> filters
     )
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(filters);
+
         foreach (var filter in filters)
         {
             builder.Config.ConsoleCategoryFilters[filter.Key] = filter.Value;
@@ -147,6 +176,8 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder WithConsoleWithoutGlobalFilters(this ZLoggerBuilder builder)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+
         builder.Config.ConsoleUseGlobalFilters = false;
         return builder;
     }
@@ -156,8 +187,10 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder WithConsoleOnlyCategory(this ZLoggerBuilder builder, string categoryPrefix)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentException.ThrowIfNullOrWhiteSpace(categoryPrefix);
-        AddDistinctPrefixes(builder.Config.ConsoleIncludeCategories, [categoryPrefix]);
+
+        CategoryPrefixMatcher.AddDistinct(builder.Config.ConsoleIncludeCategories, [categoryPrefix]);
         return builder;
     }
 
@@ -169,8 +202,16 @@ public static partial class ZLoggerBuilderConfigExtensions
         params string[] categoryPrefixes
     )
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(categoryPrefixes);
-        AddDistinctPrefixes(builder.Config.ConsoleIncludeCategories, categoryPrefixes);
+
+        var normalized = CategoryPrefixMatcher.Normalize(categoryPrefixes);
+        if (normalized.Length == 0)
+        {
+            throw new ArgumentException("至少需要提供一个非空的分类前缀。", nameof(categoryPrefixes));
+        }
+
+        CategoryPrefixMatcher.AddDistinct(builder.Config.ConsoleIncludeCategories, normalized);
         return builder;
     }
 
@@ -179,8 +220,10 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder WithConsoleExcludeCategory(this ZLoggerBuilder builder, string categoryPrefix)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentException.ThrowIfNullOrWhiteSpace(categoryPrefix);
-        AddDistinctPrefixes(builder.Config.ConsoleExcludeCategories, [categoryPrefix]);
+
+        CategoryPrefixMatcher.AddDistinct(builder.Config.ConsoleExcludeCategories, [categoryPrefix]);
         return builder;
     }
 
@@ -192,8 +235,10 @@ public static partial class ZLoggerBuilderConfigExtensions
         params string[] categoryPrefixes
     )
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(categoryPrefixes);
-        AddDistinctPrefixes(builder.Config.ConsoleExcludeCategories, categoryPrefixes);
+
+        CategoryPrefixMatcher.AddDistinct(builder.Config.ConsoleExcludeCategories, categoryPrefixes);
         return builder;
     }
 
@@ -201,22 +246,5 @@ public static partial class ZLoggerBuilderConfigExtensions
     {
         return builder.Config.Outputs.LastOrDefault()
             ?? throw new InvalidOperationException("请先调用 AddFileOutput / AddFeatureOutput 等方法添加文件输出，再配置输出路由或过滤规则。");
-    }
-
-    private static void AddDistinctPrefixes(List<string> target, IEnumerable<string> prefixes)
-    {
-        foreach (var raw in prefixes)
-        {
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                continue;
-            }
-
-            var trimmed = raw.Trim();
-            if (!target.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
-            {
-                target.Add(trimmed);
-            }
-        }
     }
 }

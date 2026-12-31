@@ -44,17 +44,7 @@ internal sealed class DelegateLogInterceptor : ILogInterceptor
         if (_filter is not null)
             return _filter(category, logLevel);
 
-        if (logLevel < MinLevel)
-            return false;
-
-        if (MaxLevel.HasValue && logLevel > MaxLevel.Value)
-            return false;
-
-        if (!string.IsNullOrEmpty(CategoryPrefix) &&
-            !category.StartsWith(CategoryPrefix, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        return true;
+        return CategoryPrefixMatcher.MatchesInterceptor(category, logLevel, MinLevel, MaxLevel, CategoryPrefix);
     }
 
     public void OnLog(LogInterceptContext context) => _onLog(context);

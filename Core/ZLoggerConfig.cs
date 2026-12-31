@@ -8,6 +8,21 @@ namespace LyuLogExtension.Core;
 /// </summary>
 internal class ZLoggerConfig
 {
+    internal static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+
+    internal static readonly StringComparer PathComparer =
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparer.OrdinalIgnoreCase
+            : StringComparer.Ordinal;
+
+    /// <summary>
+    /// 解析相对输出路径时固化的基准目录（为 null 时按构建期 Environment.CurrentDirectory 固化）
+    /// </summary>
+    public string? BaseDirectory { get; set; }
+
     /// <summary>
     /// 日志输出配置列表
     /// </summary>
@@ -28,7 +43,7 @@ internal class ZLoggerConfig
     /// Key: 类别名称（如 "System.Net.Http"）
     /// Value: 最低日志级别
     /// </summary>
-    public Dictionary<string, LogLevel> CategoryFilters { get; set; } = [];
+    public Dictionary<string, LogLevel> CategoryFilters { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 额外的日志配置回调（如添加控制台、Debug 输出等）
@@ -48,7 +63,7 @@ internal class ZLoggerConfig
     /// <summary>
     /// 控制台独立过滤器（优先于全局过滤器）
     /// </summary>
-    public Dictionary<string, LogLevel> ConsoleCategoryFilters { get; set; } = [];
+    public Dictionary<string, LogLevel> ConsoleCategoryFilters { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 控制台是否使用全局过滤器（默认 true）
@@ -85,59 +100,130 @@ internal class ZLoggerConfig
     /// </summary>
     public List<LogInterceptorDescriptor> Interceptors { get; set; } = [];
 
-    internal LogQueryConfiguration CreateQueryConfiguration()
+    internal string ResolveEffectiveBaseDirectory()
     {
+        return string.IsNullOrWhiteSpace(BaseDirectory)
+            ? Path.GetFullPath(Environment.CurrentDirectory)
+            : Path.GetFullPath(BaseDirectory);
+    }
+
+    internal LogQueryConfiguration CreateQueryConfiguration(string? baseDirectory = null)
+    {
+        var effectiveBase = string.IsNullOrWhiteSpace(baseDirectory)
+            ? ResolveEffectiveBaseDirectory()
+            : Path.GetFullPath(baseDirectory);
+
         if (Outputs.Count == 0)
         {
-            return new LogQueryConfiguration([
-                new LogQueryDirectory(ResolveOutputDirectory("logs/"), GlobalRollingInterval)
-            ]);
+            return new LogQueryConfiguration(
+                [new LogQueryDirectory(ResolveOutputDirectory("logs/", effectiveBase), GlobalRollingInterval)],
+                HasMultipleOutputs: false);
         }
 
         var entries = Outputs
             .Select(output => new LogQueryDirectory(
-                ResolveOutputDirectory(output.Path),
+                ResolveOutputDirectory(output.Path, effectiveBase),
                 output.RollingInterval ?? GlobalRollingInterval))
             .ToArray();
 
-        return new LogQueryConfiguration(NormalizeDirectories(entries));
+        return new LogQueryConfiguration(NormalizeDirectories(entries), HasMultipleOutputs: Outputs.Count > 1);
+    }
+
+    internal string[] ResolveCleanupDirectories(string? baseDirectory = null)
+    {
+        var effectiveBase = string.IsNullOrWhiteSpace(baseDirectory)
+            ? ResolveEffectiveBaseDirectory()
+            : Path.GetFullPath(baseDirectory);
+
+        var outputPaths = Outputs.Count == 0
+            ? ["logs/"]
+            : Outputs.Select(static x => x.Path);
+
+        return outputPaths
+            .Select(path => ResolveOutputDirectory(path, effectiveBase))
+            .Distinct(PathComparer)
+            .ToArray();
+    }
+
+    /// <summary>
+    /// 将配置中的输出路径固化为绝对路径前缀（保留尾部目录分隔符或文件名前缀）
+    /// </summary>
+    internal static string ResolveOutputPathPrefix(string path, string? baseDirectory = null)
+    {
+        var effectiveBase = string.IsNullOrWhiteSpace(baseDirectory)
+            ? Environment.CurrentDirectory
+            : baseDirectory;
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            var defaultDir = ResolveOutputDirectory("logs/", effectiveBase);
+            return EnsureTrailingSeparator(defaultDir);
+        }
+
+        var trimmedPath = path.Trim();
+        var resolvedDir = ResolveOutputDirectory(trimmedPath, effectiveBase);
+
+        if (Path.EndsInDirectorySeparator(trimmedPath))
+        {
+            return EnsureTrailingSeparator(resolvedDir);
+        }
+
+        var filePrefix = Path.GetFileName(trimmedPath);
+        return Path.Combine(resolvedDir, filePrefix);
     }
 
     internal static string ResolveOutputDirectory(string path, string? baseDirectory = null)
     {
-        var effectiveBase = baseDirectory ?? AppContext.BaseDirectory;
+        var effectiveBase = string.IsNullOrWhiteSpace(baseDirectory)
+            ? Environment.CurrentDirectory
+            : baseDirectory;
+
         if (string.IsNullOrWhiteSpace(path))
         {
-            return Path.GetFullPath("logs", effectiveBase);
+            return TrimTrailingDirectorySeparator(Path.GetFullPath("logs", effectiveBase));
         }
 
+        var trimmedPath = path.Trim();
         string directory;
-        if (path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar))
+        if (Path.EndsInDirectorySeparator(trimmedPath))
         {
-            // 以目录分隔符结尾时，路径本身即目标目录（如 "logs/workflow/" -> "logs/workflow"）
-            directory = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (string.IsNullOrWhiteSpace(directory))
-            {
-                directory = path;
-            }
+            // 直接交由 Path.GetFullPath 处理，避免 TrimEnd 把 "C:/" 截成 "C:" 导致解析为盘符当前目录
+            directory = Path.GetFullPath(trimmedPath, effectiveBase);
         }
         else
         {
             // 不以分隔符结尾时，末段为文件名前缀（如 "logs/workflow/wf-" -> "logs/workflow"）
-            directory = Path.GetDirectoryName(path) ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(directory))
-            {
-                directory = ".";
-            }
+            var dirPart = Path.GetDirectoryName(trimmedPath);
+            directory = string.IsNullOrEmpty(dirPart)
+                ? Path.GetFullPath(effectiveBase)
+                : Path.GetFullPath(dirPart, effectiveBase);
         }
 
-        return Path.GetFullPath(directory, effectiveBase);
+        return TrimTrailingDirectorySeparator(directory);
+    }
+
+    private static string EnsureTrailingSeparator(string directory)
+    {
+        return Path.EndsInDirectorySeparator(directory)
+            ? directory
+            : directory + Path.DirectorySeparatorChar;
+    }
+
+    private static string TrimTrailingDirectorySeparator(string fullPath)
+    {
+        var root = Path.GetPathRoot(fullPath);
+        if (!string.IsNullOrEmpty(root) && string.Equals(fullPath, root, PathComparison))
+        {
+            return fullPath;
+        }
+
+        return Path.TrimEndingDirectorySeparator(fullPath);
     }
 
     private static LogQueryDirectory[] NormalizeDirectories(IReadOnlyList<LogQueryDirectory> directories)
     {
         // 先按目录合并同路径的滚动间隔（取覆盖范围更宽的间隔），再按路径长度升序去除子目录重复扫描
-        var mergedByPath = new Dictionary<string, RollingInterval>(StringComparer.OrdinalIgnoreCase);
+        var mergedByPath = new Dictionary<string, RollingInterval>(PathComparer);
         foreach (var entry in directories)
         {
             if (string.IsNullOrWhiteSpace(entry.Path))
@@ -145,7 +231,7 @@ internal class ZLoggerConfig
                 continue;
             }
 
-            var fullPath = Path.GetFullPath(entry.Path);
+            var fullPath = TrimTrailingDirectorySeparator(Path.GetFullPath(entry.Path));
             mergedByPath[fullPath] = mergedByPath.TryGetValue(fullPath, out var existing)
                 ? GetWiderRollingInterval(existing, entry.RollingInterval)
                 : entry.RollingInterval;
@@ -153,7 +239,7 @@ internal class ZLoggerConfig
 
         var orderedPaths = mergedByPath.Keys
             .OrderBy(static x => x.Length)
-            .ThenBy(static x => x, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(static x => x, PathComparer)
             .ToArray();
 
         var normalized = new List<LogQueryDirectory>(orderedPaths.Length);
@@ -195,16 +281,14 @@ internal class ZLoggerConfig
 
     private static bool IsSameOrChildPath(string parentPath, string candidatePath)
     {
-        if (string.Equals(parentPath, candidatePath, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(parentPath, candidatePath, PathComparison))
         {
             return true;
         }
 
-        var normalizedParent = parentPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
-        var normalizedCandidate = candidatePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
+        var normalizedParent = EnsureTrailingSeparator(parentPath);
+        var normalizedCandidate = EnsureTrailingSeparator(candidatePath);
 
-        return normalizedCandidate.StartsWith(normalizedParent, StringComparison.OrdinalIgnoreCase);
+        return normalizedCandidate.StartsWith(normalizedParent, PathComparison);
     }
 }

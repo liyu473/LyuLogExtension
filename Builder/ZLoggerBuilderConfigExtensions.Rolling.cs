@@ -12,6 +12,8 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder WithRollingInterval(this ZLoggerBuilder builder, RollingInterval interval)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+
         builder.Config.GlobalRollingInterval = interval;
         return builder;
     }
@@ -21,6 +23,9 @@ public static partial class ZLoggerBuilderConfigExtensions
     /// </summary>
     public static ZLoggerBuilder WithRollingSizeKB(this ZLoggerBuilder builder, int sizeKB)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sizeKB);
+
         builder.Config.GlobalRollingSizeKB = sizeKB;
         return builder;
     }

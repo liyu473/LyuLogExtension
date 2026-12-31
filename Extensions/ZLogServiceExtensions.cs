@@ -13,19 +13,36 @@ namespace LyuLogExtension.Extensions;
 public static class ZLogServiceExtensions
 {
     /// <summary>
-    /// 添加 ZLogger 日志服务（使用默认配置）
+    /// 添加 ZLogger 日志服务（使用默认配置；若此前已通过 ZLogFactory.Configure 初始化则复用其配置且不接管其释放）
     /// </summary>
     public static IServiceCollection AddZLogger(this IServiceCollection services)
     {
-        if (ZLogFactory.CustomFactory is not null)
-        {
-            return services.RegisterExistingFactory(ZLogFactory.CustomFactory, LogQueryConfiguration.CreateDefault());
-        }
+        ArgumentNullException.ThrowIfNull(services);
 
-        var config = new ZLoggerConfig();
-        var factory = ZLogFactory.CreateFactoryWithConfig(config, enableCleanup: true, deferDiResolution: true);
-        ZLogFactory.SetFactory(factory);
-        return services.RegisterManagedFactory(factory, config.CreateQueryConfiguration());
+        var capturedBaseDirectory = Path.GetFullPath(Environment.CurrentDirectory);
+
+        services.AddSingleton<ILoggerFactory>(sp =>
+        {
+            if (ZLogFactory.TryGetActiveCustomFactory() is { } existing)
+            {
+                return WrapExistingFactoryForDi(existing, sp);
+            }
+
+            var config = new ZLoggerConfig { BaseDirectory = capturedBaseDirectory };
+            var factory = ZLogFactory.CreateFactoryWithConfig(config, enableCleanup: true, deferDiResolution: true);
+            factory.AttachServiceProvider(sp);
+            ZLogFactory.SetFactory(factory);
+            return factory;
+        });
+        services.TryAddSingleton(typeof(ILogger<>), typeof(Logger<>));
+        services.AddSingleton<ILogQueryService>(sp =>
+        {
+            var loggerFactory = sp.GetService<ILoggerFactory>();
+            var queryConfig = ExtractQueryConfiguration(loggerFactory)
+                ?? LogQueryConfiguration.CreateDefault(capturedBaseDirectory);
+            return new LogQueryService(queryConfig);
+        });
+        return services;
     }
 
     /// <summary>
@@ -35,28 +52,34 @@ public static class ZLogServiceExtensions
         this IServiceCollection services,
         Action<ZLoggerBuilder> configure)
     {
+        ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configure);
 
         var builder = new ZLoggerBuilder();
+        builder.Config.BaseDirectory = Path.GetFullPath(Environment.CurrentDirectory);
         configure(builder);
 
         services.RegisterBuilderInterceptorTypes(builder.Config);
-        var factory = builder.BuildForDi();
-        ZLogFactory.SetFactory(factory);
-        return services.RegisterManagedFactory(factory, builder.Config.CreateQueryConfiguration());
+        return services.RegisterDeferredManagedFactory(builder, builder.Config.CreateQueryConfiguration());
     }
 
     /// <summary>
-    /// 添加 ZLogger 日志服务（使用自定义工厂）
+    /// 添加 ZLogger 日志服务（使用自定义工厂，不由 DI 容器接管释放）
     /// </summary>
     public static IServiceCollection AddZLogger(
         this IServiceCollection services,
         ILoggerFactory customFactory)
     {
+        ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(customFactory);
 
         ZLogFactory.SetFactory(customFactory);
-        return services.RegisterExistingFactory(customFactory, LogQueryConfiguration.CreateDefault());
+        var queryConfig = ExtractQueryConfiguration(customFactory) ?? LogQueryConfiguration.CreateDefault();
+
+        services.AddSingleton<ILoggerFactory>(sp => WrapExistingFactoryForDi(customFactory, sp));
+        services.TryAddSingleton(typeof(ILogger<>), typeof(Logger<>));
+        services.AddSingleton<ILogQueryService>(_ => new LogQueryService(queryConfig));
+        return services;
     }
 
     /// <summary>
@@ -67,10 +90,14 @@ public static class ZLogServiceExtensions
         IConfiguration configuration,
         string configSectionName = "ZLogger")
     {
-        var config = configuration.ParseFromConfiguration(configSectionName);
-        var factory = ZLogFactory.CreateFactoryWithConfig(config, enableCleanup: true, deferDiResolution: true);
-        ZLogFactory.SetFactory(factory);
-        return services.RegisterManagedFactory(factory, config.CreateQueryConfiguration());
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
+
+        var builder = new ZLoggerBuilder();
+        builder.Config.BaseDirectory = Path.GetFullPath(Environment.CurrentDirectory);
+        builder.FromConfiguration(configuration, configSectionName);
+
+        return services.RegisterDeferredManagedFactory(builder, builder.Config.CreateQueryConfiguration());
     }
 
     /// <summary>
@@ -82,16 +109,17 @@ public static class ZLogServiceExtensions
         Action<ZLoggerBuilder> configure,
         string configSectionName = "ZLogger")
     {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(configure);
 
         var builder = new ZLoggerBuilder();
+        builder.Config.BaseDirectory = Path.GetFullPath(Environment.CurrentDirectory);
         builder.FromConfiguration(configuration, configSectionName);
         configure(builder);
 
         services.RegisterBuilderInterceptorTypes(builder.Config);
-        var factory = builder.BuildForDi();
-        ZLogFactory.SetFactory(factory);
-        return services.RegisterManagedFactory(factory, builder.Config.CreateQueryConfiguration());
+        return services.RegisterDeferredManagedFactory(builder, builder.Config.CreateQueryConfiguration());
     }
 
     /// <summary>
@@ -107,7 +135,7 @@ public static class ZLogServiceExtensions
     }
 
     /// <summary>
-    /// 注册日志拦截器实例到 DI 容器
+    /// 注册日志拦截器实例到 DI 容器（外部传入实例不由 DI 容器自动释放）
     /// </summary>
     public static IServiceCollection AddLogInterceptor(
         this IServiceCollection services,
@@ -179,34 +207,42 @@ public static class ZLogServiceExtensions
     }
 
     /// <summary>
-    /// 注册由 DI 容器托管并绑定延迟解析的 LoggerFactory
+    /// 延迟到首次触发时再构建 CompositeLoggerFactory：
+    /// ConfigureServices 阶段零定时器/文件流泄漏，且无论 ZLogFactory.Get 还是 DI 容器先访问均共享同一实例
     /// </summary>
-    private static IServiceCollection RegisterManagedFactory(
+    private static IServiceCollection RegisterDeferredManagedFactory(
         this IServiceCollection services,
-        CompositeLoggerFactory factory,
+        ZLoggerBuilder builder,
         LogQueryConfiguration queryConfiguration)
     {
+        var pendingSlot = ZLogFactory.RegisterPendingFactory(builder.BuildForDi);
+
         services.AddSingleton<ILoggerFactory>(sp =>
         {
+            var factory = ZLogFactory.MaterializePendingFactory(pendingSlot);
             factory.AttachServiceProvider(sp);
             return factory;
         });
-        services.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
+        services.TryAddSingleton(typeof(ILogger<>), typeof(Logger<>));
         services.AddSingleton<ILogQueryService>(_ => new LogQueryService(queryConfiguration));
         return services;
     }
 
-    /// <summary>
-    /// 注册外部提供的 LoggerFactory 实例（不由 DI 接管释放）
-    /// </summary>
-    private static IServiceCollection RegisterExistingFactory(
-        this IServiceCollection services,
-        ILoggerFactory factory,
-        LogQueryConfiguration queryConfiguration)
+    private static ILoggerFactory WrapExistingFactoryForDi(ILoggerFactory existing, IServiceProvider serviceProvider)
     {
-        services.AddSingleton(factory);
-        services.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
-        services.AddSingleton<ILogQueryService>(_ => new LogQueryService(queryConfiguration));
-        return services;
+        if (existing is CompositeLoggerFactory composite)
+        {
+            composite.AttachServiceProvider(serviceProvider);
+            return new NonOwningLoggerFactory(composite, serviceProvider);
+        }
+
+        return new NonOwningLoggerFactory(existing);
     }
+
+    private static LogQueryConfiguration? ExtractQueryConfiguration(ILoggerFactory? factory) => factory switch
+    {
+        CompositeLoggerFactory composite => composite.QueryConfiguration,
+        NonOwningLoggerFactory wrapper => wrapper.QueryConfiguration,
+        _ => null
+    };
 }

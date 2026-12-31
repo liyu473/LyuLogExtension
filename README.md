@@ -173,8 +173,9 @@ services.AddZLogger(builder => builder
 ```
 
 - **白名单与级别上限协同**：`OnlyCategory` / `OnlyCategories` 与 `MinLevel` / `MaxLevel`、全局/独立 `LogLevel` 过滤统一在单条谓词内校验，不会互相覆盖或破坏 `MaxLevel`。
-- **独占分流（`exclusive: true` / `.Exclusive()`）**：自动将该输出的分类白名单从其他未配置白名单的通用文件输出中排除（与声明顺序无关，且不影响控制台调试输出）。
+- **独占分流（`exclusive: true` / `.Exclusive()`）**：自动将该输出的分类白名单从其他未配置白名单的通用文件输出中排除（与声明顺序无关，且不影响控制台调试输出）。注意：`.Exclusive()` 需配合白名单前缀（`OnlyCategory` / `OnlyCategories` / `IncludeCategories`）才会生效。
 - **细粒度控制**：如果希望某功能日志不进 `logs/info/`，但异常仍汇总进 `logs/error/`，保持 `exclusive: false` 并在 `AddInfoOutput()` 后链式调用 `.ExcludeCategory(...)` 即可。
+- **前缀匹配边界**：分类前缀采用忽略大小写的前缀匹配（`StartsWith`）。若存在相似前缀的兄弟命名空间（如 `MyApp.Order` 与 `MyApp.OrderHistory`），建议以点号结尾（如 `"MyApp.Order."`）避免误匹配。
 
 ## 滚动配置
 
@@ -309,7 +310,10 @@ logger.ZLogInformation($"消息");
 2025-01-01 12:00:00.000 [INF] [MyApp.Services.UserService:42] 用户登录成功
 2025-01-01 12:00:00.001 [ERR] [MyApp.Controllers.ApiController:78] 数据库连接失败
 异常: System.InvalidOperationException: Connection timeout
-堆栈: at MyApp.Controllers.ApiController.GetData() in ApiController.cs:line 78
+ ---> System.TimeoutException: Socket timed out
+   at MyApp.DbClient.Open() in DbClient.cs:line 30
+   --- End of inner exception stack trace ---
+   at MyApp.Controllers.ApiController.GetData() in ApiController.cs:line 78
 ```
 
 ## 日志查询
@@ -358,10 +362,10 @@ services.AddZLogger(builder => builder
 ```
 
 **默认行为：**
-- 启动时立即清理过期日志
+- 启动时在后台立即异步清理一次过期日志（不阻塞启动/UI 线程）
 - 后台每小时检查一次
 - 保留最近 7 天的日志
-- 按文件最后修改时间判断是否过期
+- 按文件最后修改时间（UTC）判断是否过期
 
 ## 日志拦截器（界面实时日志 / 报警联动 / 输出抑制）
 
@@ -369,7 +373,7 @@ services.AddZLogger(builder => builder
 
 核心类型位于 `LyuLogExtension` 命名空间：
 - `ILogInterceptor`：拦截器契约，默认提供 `MinLevel`、`MaxLevel`、`CategoryPrefix` 与 `ShouldIntercept(category, logLevel)`，最小实现仅需编写 `OnLog(LogInterceptContext context)`。
-- `LogInterceptContext`：单条日志上下文，包含 `Timestamp`、`LogLevel`、`Category`、`EventId`、`Message`（命中拦截器时才按需格式化）、`Exception`、`Scopes` 以及下游控制位 `SuppressOutput`。
+- `LogInterceptContext`：单条日志上下文，包含 `Timestamp`、`LogLevel`、`Category`、`EventId`、`Message`、`Exception`、`Scopes` 以及下游控制位 `SuppressOutput`。未命中任何拦截器时不会创建上下文或格式化消息；命中时同步固化 `Message` 与 `Scopes` 快照，可安全异步投递至 UI 线程或 `Channel<LogInterceptContext>`。
 
 ### 1. 极简 Lambda 写法（同时落盘并推送到界面）
 
@@ -470,8 +474,9 @@ builder.AddInterceptor(ctx =>
 ### 注意事项
 
 - **不要在拦截器内同步阻塞**：`OnLog` 在调用 `logger.ZLog*` 的线程同步执行，切勿在回调里调用 `Dispatcher.Invoke`（同步阻塞）或长耗时 I/O，推荐使用 `Dispatcher.BeginInvoke`、`SynchronizationContext.Post` 或 `System.Threading.Channels.Channel<T>` 异步转发到 UI。
-- **异常隔离与防重入**：单个拦截器抛出异常会被安全隔离，不会影响其他拦截器、磁盘落盘或业务线程；拦截器内部若再次调用 `ILogger`，内置 `AsyncLocal` 重入守卫会自动跳过拦截器，防止递归死循环（仍正常落盘）。
-- **资源释放**：直接传入 `builder.AddInterceptor(instance)` 且实现 `IDisposable` 的拦截器会随 `ILoggerFactory.Dispose()` 自动释放；由 DI 容器注册的 `ILogInterceptor` 由容器负责释放，不会重复释放。
+- **异常隔离与防重入**：单个拦截器抛出异常（以及 DI 拦截器延迟解析失败）会被安全隔离，不会影响其他拦截器、磁盘落盘或业务线程；拦截器内部若再次调用 `ILogger`，内置 `AsyncLocal` 重入守卫会自动跳过拦截器，防止递归死循环（仍正常落盘）。**注意**：若在 `OnLog` 内首次懒启动常驻后台消费循环（如 `Task.Run(...)`），该任务会继承重入守卫状态导致其内部日志长期绕过拦截器；请在应用启动阶段提前启动消费循环，或在 `OnLog` 中启动后台任务时使用 `ExecutionContext.SuppressFlow()`。
+- **前缀匹配边界**：`CategoryPrefix` 采用忽略大小写的前缀匹配（`StartsWith`），若需避免匹配兄弟命名空间（如 `MyApp.Order` 误匹配 `MyApp.OrderHistory`），建议使用带点号的前缀（如 `"MyApp.Order."`）。
+- **资源释放**：直接传入 `builder.AddInterceptor(instance)` 且实现 `IDisposable` 的拦截器会随 `ILoggerFactory.Dispose()` 自动释放；通过 `services.AddLogInterceptor<T>()` 或工厂委托 `services.AddLogInterceptor(sp => ...)` 注册且实现 `IDisposable` 的拦截器由 DI 容器负责释放，不会重复释放；通过 `services.AddLogInterceptor(instance)` 直接传入的外部实例不由 Microsoft DI 容器释放，需由调用方自行管理其生命周期。
 - **静态 `ZLogFactory` 模式**：`ZLogFactory.Configure(...)` 支持 Lambda、拦截器实例以及具备无参构造函数的 `AddInterceptor<T>()`；带依赖注入构造参数的拦截器请通过 `services.AddZLogger(...)` 或 `services.AddLogInterceptor<T>()` 注册。
 
 ## 默认配置
@@ -520,7 +525,7 @@ builder.AddInterceptor(ctx =>
 | `WithCleanupInterval(interval)` | 设置后台清理间隔 |
 | `DisableBackgroundCleanup()` | 禁用后台清理（仅启动时清理） |
 | `FromConfiguration(config, section?)` | 从配置文件加载 |
-| `WithAdditionalConfiguration(action)` | 额外 ILoggingBuilder 配置 |
+| `WithAdditionalConfiguration(action)` | 额外 ILoggingBuilder 配置（脱离控制台独立生效） |
 | `AddInterceptor(interceptor)` | 添加自定义 `ILogInterceptor` 实例 |
 | `AddInterceptor(onLog, min?, max?, prefix?)` | 添加委托拦截器（支持级别范围与类别前缀过滤） |
 | `AddInterceptor(onLog, filter)` | 添加带自定义过滤谓词的委托拦截器 |

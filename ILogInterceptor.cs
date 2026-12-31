@@ -27,20 +27,8 @@ public interface ILogInterceptor
     /// 快速判断是否应拦截指定类别与级别的日志。
     /// 在消息格式化之前调用，用于避免未命中日志产生额外字符串分配。
     /// </summary>
-    bool ShouldIntercept(string category, LogLevel logLevel)
-    {
-        if (logLevel == LogLevel.None || logLevel < MinLevel)
-            return false;
-
-        if (MaxLevel.HasValue && logLevel > MaxLevel.Value)
-            return false;
-
-        if (!string.IsNullOrEmpty(CategoryPrefix) &&
-            !category.StartsWith(CategoryPrefix, StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        return true;
-    }
+    bool ShouldIntercept(string category, LogLevel logLevel) =>
+        Core.CategoryPrefixMatcher.MatchesInterceptor(category, logLevel, MinLevel, MaxLevel, CategoryPrefix);
 
     /// <summary>
     /// 处理命中的日志条目。

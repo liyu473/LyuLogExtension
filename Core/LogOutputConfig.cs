@@ -36,7 +36,7 @@ internal class LogOutputConfig
     /// <summary>
     /// 此输出的独立类别过滤器（优先于全局过滤器）
     /// </summary>
-    public Dictionary<string, LogLevel> CategoryFilters { get; set; } = [];
+    public Dictionary<string, LogLevel> CategoryFilters { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// 是否使用全局过滤器（默认 true）

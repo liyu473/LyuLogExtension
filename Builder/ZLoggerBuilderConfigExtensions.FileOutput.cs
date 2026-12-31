@@ -9,6 +9,8 @@ namespace LyuLogExtension.Builder;
 /// </summary>
 public static partial class ZLoggerBuilderConfigExtensions
 {
+    private static readonly char[] InvalidFeatureNameChars = Path.GetInvalidFileNameChars();
+
     /// <summary>
     /// 添加文件输出
     /// </summary>
@@ -22,9 +24,13 @@ public static partial class ZLoggerBuilderConfigExtensions
         LogLevel minLevel = LogLevel.Trace,
         LogLevel? maxLevel = null)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ValidateLevelRange(minLevel, maxLevel);
+
         builder.Config.Outputs.Add(new LogOutputConfig
         {
-            Path = path,
+            Path = path.Trim(),
             MinLevel = minLevel,
             MaxLevel = maxLevel
         });
@@ -42,9 +48,14 @@ public static partial class ZLoggerBuilderConfigExtensions
         RollingInterval rollingInterval,
         int rollingSizeKB)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ValidateLevelRange(minLevel, maxLevel);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rollingSizeKB);
+
         builder.Config.Outputs.Add(new LogOutputConfig
         {
-            Path = path,
+            Path = path.Trim(),
             MinLevel = minLevel,
             MaxLevel = maxLevel,
             RollingInterval = rollingInterval,
@@ -119,15 +130,12 @@ public static partial class ZLoggerBuilderConfigExtensions
         string? path = null,
         bool exclusive = false)
     {
+        ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(categoryPrefixes);
+        ValidateLevelRange(minLevel, maxLevel);
 
-        var prefixes = categoryPrefixes
-            .Where(static prefix => !string.IsNullOrWhiteSpace(prefix))
-            .Select(static prefix => prefix.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (prefixes.Count == 0)
+        var prefixes = CategoryPrefixMatcher.Normalize(categoryPrefixes);
+        if (prefixes.Length == 0)
         {
             throw new ArgumentException("至少需要提供一个非空的分类前缀。", nameof(categoryPrefixes));
         }
@@ -135,18 +143,11 @@ public static partial class ZLoggerBuilderConfigExtensions
         string resolvedPath;
         if (!string.IsNullOrWhiteSpace(path))
         {
-            resolvedPath = path;
+            resolvedPath = path.Trim();
         }
         else
         {
-            ArgumentException.ThrowIfNullOrWhiteSpace(featureName);
-            var normalizedFeature = featureName.Trim().Trim('/', '\\');
-            if (string.IsNullOrWhiteSpace(normalizedFeature))
-            {
-                throw new ArgumentException("功能名称不能为空或仅包含路径分隔符。", nameof(featureName));
-            }
-
-            resolvedPath = $"logs/{normalizedFeature}/";
+            resolvedPath = BuildSafeFeatureOutputPath(featureName);
         }
 
         builder.Config.Outputs.Add(new LogOutputConfig
@@ -154,10 +155,50 @@ public static partial class ZLoggerBuilderConfigExtensions
             Path = resolvedPath,
             MinLevel = minLevel,
             MaxLevel = maxLevel,
-            IncludeCategories = prefixes,
+            IncludeCategories = [.. prefixes],
             IsExclusive = exclusive
         });
 
         return builder;
+    }
+
+    private static void ValidateLevelRange(LogLevel minLevel, LogLevel? maxLevel)
+    {
+        if (maxLevel.HasValue && maxLevel.Value < minLevel)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxLevel), maxLevel, "最大日志级别不能小于最小日志级别。");
+        }
+    }
+
+    private static string BuildSafeFeatureOutputPath(string featureName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(featureName);
+
+        var trimmed = featureName.Trim();
+        if (Path.IsPathRooted(trimmed))
+        {
+            throw new ArgumentException("功能名称不能为绝对路径，如需自定义目录请通过 path 参数指定。", nameof(featureName));
+        }
+
+        var normalized = trimmed.Trim('/', '\\');
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            throw new ArgumentException("功能名称不能为空或仅包含路径分隔符。", nameof(featureName));
+        }
+
+        var segments = normalized.Split(['/', '\\']);
+        foreach (var segment in segments)
+        {
+            if (string.IsNullOrWhiteSpace(segment) ||
+                segment is "." or ".." ||
+                segment.IndexOfAny(InvalidFeatureNameChars) >= 0)
+            {
+                throw new ArgumentException(
+                    $"功能名称 '{featureName}' 包含非法路径字符或路径穿越段（如 '..'）。",
+                    nameof(featureName));
+            }
+        }
+
+        return $"logs/{string.Join('/', segments)}/";
     }
 }

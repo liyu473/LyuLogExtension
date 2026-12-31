@@ -10,10 +10,13 @@ namespace LyuLogExtension.Builder;
 public static partial class ZLoggerBuilderConfigExtensions
 {
     /// <summary>
-    /// 添加额外的日志配置
+    /// 添加额外的日志配置（脱离控制台独立生效，仅继承全局过滤规则）
     /// </summary>
     public static ZLoggerBuilder WithAdditionalConfiguration(this ZLoggerBuilder builder, Action<ILoggingBuilder> configure)
     {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(configure);
+
         var original = builder.Config.AdditionalConfiguration;
         builder.Config.AdditionalConfiguration = b =>
         {
@@ -24,28 +27,14 @@ public static partial class ZLoggerBuilderConfigExtensions
     }
 
     /// <summary>
-    /// 从 IConfiguration 加载配置
+    /// 从 IConfiguration 加载配置（仅合并配置节中实际存在的配置项，不覆写未配置的全局选项）
     /// </summary>
     public static ZLoggerBuilder FromConfiguration(this ZLoggerBuilder builder, IConfiguration configuration, string sectionName = "ZLogger")
     {
-        var loadedConfig = configuration.ParseFromConfiguration(sectionName);
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(configuration);
 
-        // 合并全局配置
-        builder.Config.GlobalRollingInterval = loadedConfig.GlobalRollingInterval;
-        builder.Config.GlobalRollingSizeKB = loadedConfig.GlobalRollingSizeKB;
-
-        // 合并输出配置
-        foreach (var output in loadedConfig.Outputs)
-        {
-            builder.Config.Outputs.Add(output);
-        }
-
-        // 合并过滤器
-        foreach (var filter in loadedConfig.CategoryFilters)
-        {
-            builder.Config.CategoryFilters[filter.Key] = filter.Value;
-        }
-
+        builder.Config.ApplyFromConfiguration(configuration, sectionName);
         return builder;
     }
 }
