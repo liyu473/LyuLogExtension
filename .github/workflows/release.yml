@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-and-publish:
@@ -20,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Verify Tag Matches Csproj Version
         if: startsWith(github.ref, 'refs/tags/')
@@ -40,7 +41,7 @@ jobs:
           fi
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
@@ -58,12 +59,19 @@ jobs:
           rm -rf ./artifacts/nupkgs
           dotnet pack LyuLogExtension.csproj -c Release --no-build -o ./artifacts/nupkgs
 
+      - name: NuGet Login (Trusted Publishing)
+        if: ${{ !inputs.dry_run }}
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: liyu473
+
       - name: Push LyuLogExtension to NuGet
         if: ${{ !inputs.dry_run }}
-        run: dotnet nuget push ./artifacts/nupkgs/LyuLogExtension.*.nupkg --api-key ${{ secrets.NUGET_API_KEY }} --source https://api.nuget.org/v3/index.json --skip-duplicate
+        run: dotnet nuget push ./artifacts/nupkgs/LyuLogExtension.*.nupkg --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         if: startsWith(github.ref, 'refs/tags/') && !inputs.dry_run
         with:
           files: |
