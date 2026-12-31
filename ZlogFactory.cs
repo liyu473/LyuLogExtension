@@ -28,6 +28,11 @@ public static class ZLogFactory
     public static ILogger<T> Get<T>() => Factory.CreateLogger<T>();
 
     /// <summary>
+    /// 获取指定分类名称的 Logger（适合功能/操作模块命名日志）
+    /// </summary>
+    public static ILogger Get(string categoryName) => Factory.CreateLogger(categoryName);
+
+    /// <summary>
     /// 配置初始化全局 LoggerFactory（静态方式）
     /// </summary>
     public static void Configure(Action<Builder.ZLoggerBuilder> configure)
@@ -40,6 +45,11 @@ public static class ZLogFactory
     #region 内部方法
 
     /// <summary>
+    /// 获取已设置的自定义工厂（若未显式配置则为 null）
+    /// </summary>
+    internal static ILoggerFactory? CustomFactory => _customFactory;
+
+    /// <summary>
     /// 设置自定义 LoggerFactory（内部使用）
     /// </summary>
     internal static void SetFactory(ILoggerFactory factory) => _customFactory = factory;
@@ -47,13 +57,28 @@ public static class ZLogFactory
     /// <summary>
     /// 使用指定配置创建 LoggerFactory（内部使用）
     /// </summary>
-    internal static ILoggerFactory CreateFactoryWithConfig(ZLoggerConfig config)
+    internal static CompositeLoggerFactory CreateFactoryWithConfig(
+        ZLoggerConfig config,
+        bool enableCleanup = true,
+        bool deferDiResolution = false)
     {
         var factories = new List<ILoggerFactory>();
 
+        // 汇总所有独占功能输出的白名单前缀，自动从其他未配置白名单的通用文件输出中排除
+        var exclusiveCategories = config.Outputs
+            .Where(static output => output.IsExclusive && output.IncludeCategories.Count > 0)
+            .SelectMany(static output => output.IncludeCategories)
+            .Where(static prefix => !string.IsNullOrWhiteSpace(prefix))
+            .Select(static prefix => prefix.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
         foreach (var output in config.Outputs)
         {
-            factories.Add(output.CreateFactoryForOutput(config));
+            var extraExcludes = output.IncludeCategories.Count == 0 && exclusiveCategories.Length > 0
+                ? exclusiveCategories
+                : null;
+            factories.Add(output.CreateFactoryForOutput(config, extraExcludes));
         }
 
         // 如果没有配置任何输出，添加默认输出
@@ -69,7 +94,15 @@ public static class ZLogFactory
             factories.Add(config.CreateConsoleFactory());
         }
 
-        return new CompositeLoggerFactory([.. factories]);
+        var cleanupService = enableCleanup && config.RetentionDays > 0
+            ? new LogCleanupService(config)
+            : null;
+
+        var interceptorPipeline = deferDiResolution || config.Interceptors.Count > 0
+            ? new LogInterceptorPipeline(config.Interceptors, deferDiResolution)
+            : null;
+
+        return new CompositeLoggerFactory([.. factories], cleanupService, interceptorPipeline);
     }
 
     /// <summary>

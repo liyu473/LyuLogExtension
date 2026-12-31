@@ -42,4 +42,19 @@ internal class LogOutputConfig
     /// 是否使用全局过滤器（默认 true）
     /// </summary>
     public bool UseGlobalFilters { get; set; } = true;
+
+    /// <summary>
+    /// 分类白名单前缀（非空时仅允许匹配任一前缀的分类写入）
+    /// </summary>
+    public List<string> IncludeCategories { get; set; } = [];
+
+    /// <summary>
+    /// 分类黑名单前缀（匹配任一前缀的分类将被排除）
+    /// </summary>
+    public List<string> ExcludeCategories { get; set; } = [];
+
+    /// <summary>
+    /// 是否独占分流（为 true 且配置了白名单时，自动从其他未设白名单的通用文件输出中排除）
+    /// </summary>
+    public bool IsExclusive { get; set; }
 }

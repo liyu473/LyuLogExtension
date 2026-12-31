@@ -56,6 +56,16 @@ internal class ZLoggerConfig
     public bool ConsoleUseGlobalFilters { get; set; } = true;
 
     /// <summary>
+    /// 控制台分类白名单前缀（非空时仅允许匹配任一前缀的分类输出）
+    /// </summary>
+    public List<string> ConsoleIncludeCategories { get; set; } = [];
+
+    /// <summary>
+    /// 控制台分类黑名单前缀（匹配任一前缀的分类将被排除）
+    /// </summary>
+    public List<string> ConsoleExcludeCategories { get; set; } = [];
+
+    /// <summary>
     /// 日志文件保留天数（默认：7天，0 表示不清理）
     /// </summary>
     public int RetentionDays { get; set; } = 7;
@@ -70,40 +80,118 @@ internal class ZLoggerConfig
     /// </summary>
     public TimeSpan CleanupInterval { get; set; } = TimeSpan.FromHours(1);
 
+    /// <summary>
+    /// 日志拦截器注册列表（保持声明顺序）
+    /// </summary>
+    public List<LogInterceptorDescriptor> Interceptors { get; set; } = [];
+
     internal LogQueryConfiguration CreateQueryConfiguration()
     {
-        var directories = Outputs.Count == 0
-            ? [Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "logs"))]
-            : NormalizeDirectories(
-                [.. Outputs.Select(static x => ResolveOutputDirectory(x.Path))]
-            );
+        if (Outputs.Count == 0)
+        {
+            return new LogQueryConfiguration([
+                new LogQueryDirectory(ResolveOutputDirectory("logs/"), GlobalRollingInterval)
+            ]);
+        }
 
-        return new LogQueryConfiguration(directories);
-    }
-
-    private static string[] NormalizeDirectories(IReadOnlyList<string> directories)
-    {
-        var orderedDirectories = directories
-            .Where(static x => !string.IsNullOrWhiteSpace(x))
-            .Select(static x => Path.GetFullPath(x))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(static x => x.Length)
-            .ThenBy(static x => x, StringComparer.OrdinalIgnoreCase)
+        var entries = Outputs
+            .Select(output => new LogQueryDirectory(
+                ResolveOutputDirectory(output.Path),
+                output.RollingInterval ?? GlobalRollingInterval))
             .ToArray();
 
-        var normalized = new List<string>(orderedDirectories.Length);
-        foreach (var directory in orderedDirectories)
+        return new LogQueryConfiguration(NormalizeDirectories(entries));
+    }
+
+    internal static string ResolveOutputDirectory(string path, string? baseDirectory = null)
+    {
+        var effectiveBase = baseDirectory ?? AppContext.BaseDirectory;
+        if (string.IsNullOrWhiteSpace(path))
         {
-            if (normalized.Any(existing => IsSameOrChildPath(existing, directory)))
+            return Path.GetFullPath("logs", effectiveBase);
+        }
+
+        string directory;
+        if (path.EndsWith(Path.DirectorySeparatorChar) || path.EndsWith(Path.AltDirectorySeparatorChar))
+        {
+            // 以目录分隔符结尾时，路径本身即目标目录（如 "logs/workflow/" -> "logs/workflow"）
+            directory = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                directory = path;
+            }
+        }
+        else
+        {
+            // 不以分隔符结尾时，末段为文件名前缀（如 "logs/workflow/wf-" -> "logs/workflow"）
+            directory = Path.GetDirectoryName(path) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(directory))
+            {
+                directory = ".";
+            }
+        }
+
+        return Path.GetFullPath(directory, effectiveBase);
+    }
+
+    private static LogQueryDirectory[] NormalizeDirectories(IReadOnlyList<LogQueryDirectory> directories)
+    {
+        // 先按目录合并同路径的滚动间隔（取覆盖范围更宽的间隔），再按路径长度升序去除子目录重复扫描
+        var mergedByPath = new Dictionary<string, RollingInterval>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in directories)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Path))
             {
                 continue;
             }
 
-            normalized.Add(directory);
+            var fullPath = Path.GetFullPath(entry.Path);
+            mergedByPath[fullPath] = mergedByPath.TryGetValue(fullPath, out var existing)
+                ? GetWiderRollingInterval(existing, entry.RollingInterval)
+                : entry.RollingInterval;
+        }
+
+        var orderedPaths = mergedByPath.Keys
+            .OrderBy(static x => x.Length)
+            .ThenBy(static x => x, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        var normalized = new List<LogQueryDirectory>(orderedPaths.Length);
+        foreach (var path in orderedPaths)
+        {
+            var interval = mergedByPath[path];
+            var parentIndex = normalized.FindIndex(existing => IsSameOrChildPath(existing.Path, path));
+            if (parentIndex >= 0)
+            {
+                // 子目录合并到父目录扫描时，父目录需继承更宽的滚动间隔，避免查询剪枝误跳过子目录文件
+                var parent = normalized[parentIndex];
+                normalized[parentIndex] = parent with
+                {
+                    RollingInterval = GetWiderRollingInterval(parent.RollingInterval, interval)
+                };
+                continue;
+            }
+
+            normalized.Add(new LogQueryDirectory(path, interval));
         }
 
         return [.. normalized];
     }
+
+    private static RollingInterval GetWiderRollingInterval(RollingInterval left, RollingInterval right)
+    {
+        return GetIntervalSpanRank(left) >= GetIntervalSpanRank(right) ? left : right;
+    }
+
+    private static int GetIntervalSpanRank(RollingInterval interval) => interval switch
+    {
+        RollingInterval.Infinite => 5,
+        RollingInterval.Year => 4,
+        RollingInterval.Month => 3,
+        RollingInterval.Day => 2,
+        RollingInterval.Hour => 1,
+        _ => 1
+    };
 
     private static bool IsSameOrChildPath(string parentPath, string candidatePath)
     {
@@ -118,22 +206,5 @@ internal class ZLoggerConfig
             + Path.DirectorySeparatorChar;
 
         return normalizedCandidate.StartsWith(normalizedParent, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ResolveOutputDirectory(string path)
-    {
-        var trimmedPath = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (string.IsNullOrWhiteSpace(trimmedPath))
-        {
-            trimmedPath = "logs";
-        }
-
-        var directory = Path.GetDirectoryName(trimmedPath);
-        if (string.IsNullOrWhiteSpace(directory))
-        {
-            directory = trimmedPath;
-        }
-
-        return Path.GetFullPath(directory, AppContext.BaseDirectory);
     }
 }

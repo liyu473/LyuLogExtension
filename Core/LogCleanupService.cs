@@ -35,23 +35,24 @@ internal class LogCleanupService : IDisposable
         if (_config.RetentionDays <= 0) return;
 
         var cutoffDate = DateTime.Now.AddDays(-_config.RetentionDays);
+        var outputPaths = _config.Outputs.Count == 0
+            ? ["logs/"]
+            : _config.Outputs.Select(static x => x.Path);
 
-        foreach (var output in _config.Outputs)
+        var directories = outputPaths
+            .Select(static path => ZLoggerConfig.ResolveOutputDirectory(path, Environment.CurrentDirectory))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var directory in directories)
         {
-            CleanupDirectory(output.Path, cutoffDate);
+            CleanupDirectory(directory, cutoffDate);
         }
     }
 
-    private static void CleanupDirectory(string path, DateTime cutoffDate)
+    private static void CleanupDirectory(string directory, DateTime cutoffDate)
     {
         try
         {
-            var directory = Path.GetDirectoryName(path);
-            if (string.IsNullOrEmpty(directory))
-            {
-                directory = path.TrimEnd('/', '\\');
-            }
-
             if (!Directory.Exists(directory)) return;
 
             var logFiles = Directory.GetFiles(directory, "*.log", SearchOption.TopDirectoryOnly);

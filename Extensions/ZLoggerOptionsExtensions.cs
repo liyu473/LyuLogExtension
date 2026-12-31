@@ -15,12 +15,28 @@ internal static class ZLoggerOptionsExtensions
     /// <summary>
     /// 为指定输出配置创建 LoggerFactory
     /// </summary>
-    internal static ILoggerFactory CreateFactoryForOutput(this LogOutputConfig output, ZLoggerConfig globalConfig)
+    internal static ILoggerFactory CreateFactoryForOutput(
+        this LogOutputConfig output,
+        ZLoggerConfig globalConfig,
+        IReadOnlyList<string>? extraExcludeCategories = null)
     {
+        var excludeCategories = extraExcludeCategories is { Count: > 0 }
+            ? [.. output.ExcludeCategories, .. extraExcludeCategories]
+            : output.ExcludeCategories;
+
+        var filter = CreateCategoryLevelFilter(
+            output.MinLevel,
+            output.MaxLevel,
+            output.IncludeCategories,
+            excludeCategories,
+            output.UseGlobalFilters,
+            globalConfig.CategoryFilters,
+            output.CategoryFilters);
+
         return LoggerFactory.Create(logging =>
         {
             logging.ClearProviders();
-            logging.SetMinimumLevel(output.MinLevel);
+            logging.SetMinimumLevel(LogLevel.Trace);
 
             logging.AddZLoggerRollingFile(options =>
             {
@@ -33,30 +49,8 @@ internal static class ZLoggerOptionsExtensions
                 options.ConfigureOptions();
             });
 
-            // 应用级别过滤（min 和 max）
-            if (output.MaxLevel.HasValue)
-            {
-                logging.AddFilter((_, level) => level >= output.MinLevel && level <= output.MaxLevel.Value);
-            }
-            else
-            {
-                logging.AddFilter((_, level) => level >= output.MinLevel);
-            }
-
-            // 应用全局类别过滤器
-            if (output.UseGlobalFilters)
-            {
-                foreach (var filter in globalConfig.CategoryFilters)
-                {
-                    logging.AddFilter(filter.Key, filter.Value);
-                }
-            }
-
-            // 应用此输出的独立过滤器（会覆盖全局）
-            foreach (var filter in output.CategoryFilters)
-            {
-                logging.AddFilter(filter.Key, filter.Value);
-            }
+            // 使用单条统一过滤谓词，避免按 Category 注册规则覆盖默认谓词导致 MinLevel/MaxLevel 失效
+            logging.AddFilter(filter);
         });
     }
 
@@ -65,6 +59,15 @@ internal static class ZLoggerOptionsExtensions
     /// </summary>
     internal static ILoggerFactory CreateConsoleFactory(this ZLoggerConfig config)
     {
+        var filter = CreateCategoryLevelFilter(
+            LogLevel.Trace,
+            null,
+            config.ConsoleIncludeCategories,
+            config.ConsoleExcludeCategories,
+            config.ConsoleUseGlobalFilters,
+            config.CategoryFilters,
+            config.ConsoleCategoryFilters);
+
         return LoggerFactory.Create(logging =>
         {
             logging.ClearProviders();
@@ -78,21 +81,104 @@ internal static class ZLoggerOptionsExtensions
             // 应用额外配置
             config.AdditionalConfiguration?.Invoke(logging);
 
-            // 应用全局类别过滤器
-            if (config.ConsoleUseGlobalFilters)
+            // 使用单条统一过滤谓词同时校验白名单、黑名单与分类最低级别
+            logging.AddFilter(filter);
+        });
+    }
+
+    private static Func<string?, LogLevel, bool> CreateCategoryLevelFilter(
+        LogLevel minLevel,
+        LogLevel? maxLevel,
+        IReadOnlyList<string> includeCategories,
+        IReadOnlyList<string> excludeCategories,
+        bool useGlobalFilters,
+        IReadOnlyDictionary<string, LogLevel> globalFilters,
+        IReadOnlyDictionary<string, LogLevel> localFilters)
+    {
+        var includes = NormalizePrefixes(includeCategories);
+        var excludes = NormalizePrefixes(excludeCategories);
+
+        // 合并全局与输出独立分类过滤器，同键时独立规则覆盖全局规则
+        var mergedFilters = new Dictionary<string, LogLevel>(StringComparer.OrdinalIgnoreCase);
+        if (useGlobalFilters)
+        {
+            foreach (var (key, value) in globalFilters)
             {
-                foreach (var filter in config.CategoryFilters)
+                mergedFilters[key] = value;
+            }
+        }
+
+        foreach (var (key, value) in localFilters)
+        {
+            mergedFilters[key] = value;
+        }
+
+        // 按前缀长度降序预排序，使运行时首次命中即最长前缀规则（与 Microsoft.Extensions.Logging 一致）
+        var orderedFilters = mergedFilters
+            .OrderByDescending(static kv => kv.Key.Length)
+            .ToArray();
+
+        return (category, level) =>
+        {
+            if (level == LogLevel.None)
+            {
+                return false;
+            }
+
+            if (level < minLevel || (maxLevel.HasValue && level > maxLevel.Value))
+            {
+                return false;
+            }
+
+            var categoryName = category ?? string.Empty;
+
+            if (includes.Length > 0 && !MatchesAnyPrefix(categoryName, includes))
+            {
+                return false;
+            }
+
+            if (excludes.Length > 0 && MatchesAnyPrefix(categoryName, excludes))
+            {
+                return false;
+            }
+
+            foreach (var (prefix, ruleMinLevel) in orderedFilters)
+            {
+                if (prefix.Length == 0 || categoryName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    logging.AddFilter(filter.Key, filter.Value);
+                    return level >= ruleMinLevel;
                 }
             }
 
-            // 应用控制台独立过滤器（会覆盖全局）
-            foreach (var filter in config.ConsoleCategoryFilters)
+            return true;
+        };
+    }
+
+    private static string[] NormalizePrefixes(IReadOnlyList<string> prefixes)
+    {
+        if (prefixes.Count == 0)
+        {
+            return [];
+        }
+
+        return prefixes
+            .Where(static p => !string.IsNullOrWhiteSpace(p))
+            .Select(static p => p.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private static bool MatchesAnyPrefix(string categoryName, string[] prefixes)
+    {
+        foreach (var prefix in prefixes)
+        {
+            if (categoryName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
             {
-                logging.AddFilter(filter.Key, filter.Value);
+                return true;
             }
-        });
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -167,6 +253,38 @@ internal static class ZLoggerOptionsExtensions
 
                 if (int.TryParse(outputSection["RollingSizeKB"], out var outputSizeKB))
                     output.RollingSizeKB = outputSizeKB;
+
+                if (bool.TryParse(outputSection["UseGlobalFilters"], out var useGlobalFilters))
+                    output.UseGlobalFilters = useGlobalFilters;
+
+                if (bool.TryParse(outputSection["Exclusive"], out var isExclusive))
+                    output.IsExclusive = isExclusive;
+
+                foreach (var includeItem in outputSection.GetSection("IncludeCategories").GetChildren())
+                {
+                    if (!string.IsNullOrWhiteSpace(includeItem.Value))
+                    {
+                        output.IncludeCategories.Add(includeItem.Value.Trim());
+                    }
+                }
+
+                foreach (var excludeItem in outputSection.GetSection("ExcludeCategories").GetChildren())
+                {
+                    if (!string.IsNullOrWhiteSpace(excludeItem.Value))
+                    {
+                        output.ExcludeCategories.Add(excludeItem.Value.Trim());
+                    }
+                }
+
+                var outputLogLevelSection = outputSection.GetSection("LogLevel");
+                if (outputLogLevelSection.Exists())
+                {
+                    foreach (var item in outputLogLevelSection.GetChildren())
+                    {
+                        if (Enum.TryParse<LogLevel>(item.Value, out var level))
+                            output.CategoryFilters[item.Key] = level;
+                    }
+                }
 
                 config.Outputs.Add(output);
             }

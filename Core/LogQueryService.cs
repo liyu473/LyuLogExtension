@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
+using ZLogger.Providers;
 
 namespace LyuLogExtension.Core;
 
@@ -13,7 +14,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
     );
 
     private static readonly Regex LogFileNameRegex = new(
-        @"^(?<timestamp>\d{4}-\d{2}-\d{2}-\d{2})_\d{3}\.log$",
+        @"(?<timestamp>\d{4}-\d{2}-\d{2}-\d{2})_\d{3}\.log$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase
     );
 
@@ -44,9 +45,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
 
     private LogQueryPage QueryCore(LogQueryOptions options, CancellationToken cancellationToken)
     {
-        var levelFilter = options.Levels is null || options.Levels.Count == 0
-            ? null
-            : options.Levels.ToHashSet();
+        var filterState = QueryFilterState.Create(options);
         var dedup = new HashSet<LogQueryIdentity>();
         var pageItems = new List<LogQueryEntry>(options.PageSize);
         var skipCount = (options.PageNumber - 1) * options.PageSize;
@@ -59,7 +58,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
 
             try
             {
-                foreach (var entry in ReadEntriesFromFile(filePath, options, levelFilter, cancellationToken))
+                foreach (var entry in ReadEntriesFromFile(filePath, options, filterState, cancellationToken))
                 {
                     var identity = new LogQueryIdentity(
                         entry.Timestamp,
@@ -118,22 +117,28 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
     private IEnumerable<string> EnumerateCandidateFiles(LogQueryOptions options)
     {
         var files = new List<LogFileCandidate>();
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var directory in configuration.Directories)
         {
-            if (!Directory.Exists(directory))
+            if (!Directory.Exists(directory.Path))
             {
                 continue;
             }
 
-            foreach (var filePath in Directory.EnumerateFiles(directory, "*.log", SearchOption.AllDirectories))
+            foreach (var filePath in Directory.EnumerateFiles(directory.Path, "*.log", SearchOption.AllDirectories))
             {
-                if (!ShouldReadFile(filePath, options))
+                if (!seenFiles.Add(filePath))
                 {
                     continue;
                 }
 
-                files.Add(new LogFileCandidate(filePath, GetFileSortTime(filePath)));
+                if (!ShouldReadFile(filePath, directory.RollingInterval, options, out var sortTime))
+                {
+                    continue;
+                }
+
+                files.Add(new LogFileCandidate(filePath, sortTime));
             }
         }
 
@@ -151,22 +156,45 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
         }
     }
 
-    private static bool ShouldReadFile(string filePath, LogQueryOptions options)
+    private static bool ShouldReadFile(
+        string filePath,
+        RollingInterval rollingInterval,
+        LogQueryOptions options,
+        out DateTime sortTime
+    )
     {
+        var parsedStart = TryParseFileStartTime(filePath);
+        var lastWriteTime = File.GetLastWriteTime(filePath);
+        sortTime = parsedStart ?? lastWriteTime;
+
         if (!options.StartTime.HasValue && !options.EndTime.HasValue)
         {
             return true;
         }
 
-        var fileStart = GetFileSortTime(filePath);
-        var fileEnd = fileStart.AddHours(1);
-
-        if (options.StartTime.HasValue && fileEnd < options.StartTime.Value)
+        if (parsedStart.HasValue)
         {
-            return false;
+            var fileStart = parsedStart.Value;
+            // 同时结合配置的滚动周期上界与文件实际最后写入时间，避免按天/月/年滚动、
+            // 历史策略变更或 Windows 打开句柄延迟更新元数据导致漏读文件
+            var intervalEnd = GetIntervalEnd(fileStart, rollingInterval);
+            var fileEnd = lastWriteTime > intervalEnd ? lastWriteTime : intervalEnd;
+
+            if (options.StartTime.HasValue && fileEnd < options.StartTime.Value)
+            {
+                return false;
+            }
+
+            if (options.EndTime.HasValue && fileStart > options.EndTime.Value)
+            {
+                return false;
+            }
+
+            return true;
         }
 
-        if (options.EndTime.HasValue && fileStart > options.EndTime.Value)
+        // 无法从文件名解析起始时间时，仅能以最后写入时间作为上界剪枝，避免误跳过早期日志
+        if (options.StartTime.HasValue && lastWriteTime < options.StartTime.Value)
         {
             return false;
         }
@@ -174,7 +202,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
         return true;
     }
 
-    private static DateTime GetFileSortTime(string filePath)
+    private static DateTime? TryParseFileStartTime(string filePath)
     {
         var fileName = Path.GetFileName(filePath);
         var match = LogFileNameRegex.Match(fileName);
@@ -193,13 +221,23 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
             return fileStart;
         }
 
-        return File.GetLastWriteTime(filePath);
+        return null;
     }
+
+    private static DateTime GetIntervalEnd(DateTime fileStart, RollingInterval rollingInterval) => rollingInterval switch
+    {
+        RollingInterval.Hour => fileStart.AddHours(1),
+        RollingInterval.Day => fileStart.AddDays(1),
+        RollingInterval.Month => fileStart.AddMonths(1),
+        RollingInterval.Year => fileStart.AddYears(1),
+        RollingInterval.Infinite => DateTime.MaxValue,
+        _ => fileStart.AddHours(1),
+    };
 
     private static IEnumerable<LogQueryEntry> ReadEntriesFromFile(
         string filePath,
         LogQueryOptions options,
-        HashSet<LogLevel>? levelFilter,
+        QueryFilterState filterState,
         CancellationToken cancellationToken
     )
     {
@@ -228,7 +266,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
             var parsed = TryParseEntryLine(line);
             if (parsed is not null)
             {
-                FlushCurrentEntry(currentEntry, messageBuilder, options, levelFilter, fileEntries);
+                FlushCurrentEntry(currentEntry, messageBuilder, options, filterState, fileEntries);
                 currentEntry = parsed;
                 messageBuilder = new StringBuilder(parsed.Message);
                 continue;
@@ -247,7 +285,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
             messageBuilder.Append(line);
         }
 
-        FlushCurrentEntry(currentEntry, messageBuilder, options, levelFilter, fileEntries);
+        FlushCurrentEntry(currentEntry, messageBuilder, options, filterState, fileEntries);
 
         if (!options.SortDescending)
         {
@@ -269,7 +307,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
         ParsedLogEntry? currentEntry,
         StringBuilder? messageBuilder,
         LogQueryOptions options,
-        HashSet<LogLevel>? levelFilter,
+        QueryFilterState filterState,
         List<LogQueryEntry> entries
     )
     {
@@ -286,7 +324,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
             messageBuilder.ToString()
         );
 
-        if (!MatchesFilter(entry, options, levelFilter))
+        if (!MatchesFilter(entry, options, filterState))
         {
             return;
         }
@@ -297,7 +335,7 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
     private static bool MatchesFilter(
         LogQueryEntry entry,
         LogQueryOptions options,
-        HashSet<LogLevel>? levelFilter
+        QueryFilterState filterState
     )
     {
         if (options.StartTime.HasValue && entry.Timestamp < options.StartTime.Value)
@@ -310,12 +348,39 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
             return false;
         }
 
-        if (levelFilter is not null && !levelFilter.Contains(entry.Level))
+        if (filterState.Levels is not null && !filterState.Levels.Contains(entry.Level))
+        {
+            return false;
+        }
+
+        if (filterState.CategoryPrefixes is not null && !MatchesAnyCategoryPrefix(entry.Category, filterState.CategoryPrefixes))
+        {
+            return false;
+        }
+
+        if (
+            filterState.Keyword is not null &&
+            !entry.Message.Contains(filterState.Keyword, filterState.KeywordComparison) &&
+            !entry.Category.Contains(filterState.Keyword, filterState.KeywordComparison)
+        )
         {
             return false;
         }
 
         return true;
+    }
+
+    private static bool MatchesAnyCategoryPrefix(string category, string[] prefixes)
+    {
+        foreach (var prefix in prefixes)
+        {
+            if (category.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static ParsedLogEntry? TryParseEntryLine(string line)
@@ -372,6 +437,50 @@ internal sealed class LogQueryService(LogQueryConfiguration configuration) : ILo
         };
 
         return level != LogLevel.None;
+    }
+
+    private sealed class QueryFilterState
+    {
+        public HashSet<LogLevel>? Levels { get; init; }
+        public string[]? CategoryPrefixes { get; init; }
+        public string? Keyword { get; init; }
+        public StringComparison KeywordComparison { get; init; }
+
+        public static QueryFilterState Create(LogQueryOptions options)
+        {
+            var levels = options.Levels is null || options.Levels.Count == 0
+                ? null
+                : options.Levels.ToHashSet();
+
+            var prefixList = new List<string>();
+            if (!string.IsNullOrWhiteSpace(options.CategoryPrefix))
+            {
+                prefixList.Add(options.CategoryPrefix.Trim());
+            }
+
+            if (options.CategoryPrefixes is not null)
+            {
+                foreach (var prefix in options.CategoryPrefixes)
+                {
+                    if (!string.IsNullOrWhiteSpace(prefix))
+                    {
+                        var trimmed = prefix.Trim();
+                        if (!prefixList.Contains(trimmed, StringComparer.OrdinalIgnoreCase))
+                        {
+                            prefixList.Add(trimmed);
+                        }
+                    }
+                }
+            }
+
+            return new QueryFilterState
+            {
+                Levels = levels,
+                CategoryPrefixes = prefixList.Count == 0 ? null : [.. prefixList],
+                Keyword = string.IsNullOrWhiteSpace(options.Keyword) ? null : options.Keyword,
+                KeywordComparison = options.KeywordComparison
+            };
+        }
     }
 
     private sealed record ParsedLogEntry(

@@ -1,7 +1,15 @@
+using ZLogger.Providers;
+
 namespace LyuLogExtension.Core;
 
-internal sealed record LogQueryConfiguration(IReadOnlyList<string> Directories)
+internal sealed record LogQueryDirectory(string Path, RollingInterval RollingInterval);
+
+internal sealed record LogQueryConfiguration(IReadOnlyList<LogQueryDirectory> Directories)
 {
     public static LogQueryConfiguration CreateDefault() =>
-        new([Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "logs"))]);
+        new([
+            new LogQueryDirectory(
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "logs")),
+                RollingInterval.Hour)
+        ]);
 }
